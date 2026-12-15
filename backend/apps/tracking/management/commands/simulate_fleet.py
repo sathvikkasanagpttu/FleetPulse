@@ -1,21 +1,15 @@
 """Simulate 5-8 Hyderabad fleet vehicles hitting POST /api/tracking/update/ every 2 seconds."""
-import math
-import random
 import time
 
 import requests
 from django.core.management.base import BaseCommand
 
-from apps.tracking.simulator import SIMULATION_CORRIDORS, gps_simulator
+from apps.tracking.simulator import (
+    advance_vehicle_simulation_state,
+    get_corridor_waypoints_for_vehicle,
+    gps_simulator,
+)
 from apps.vehicles.models import Vehicle
-
-
-def _bearing(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dl = math.radians(lng2 - lng1)
-    x = math.sin(dl) * math.cos(p2)
-    y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
-    return round((math.degrees(math.atan2(x, y)) + 360.0) % 360.0, 1)
 
 
 class Command(BaseCommand):
@@ -47,12 +41,22 @@ class Command(BaseCommand):
                 )
                 if login_resp.status_code == 200:
                     token = login_resp.json()["access"]
-                    self.stdout.write(self.style.SUCCESS(f"Authenticated with {base_url} as {options['username']}"))
+                    self.stdout.write(
+                        self.style.SUCCESS(f"Authenticated with {base_url} as {options['username']}")
+                    )
                 else:
-                    self.stdout.write(self.style.WARNING(f"Login returned {login_resp.status_code}; falling back to --direct mode."))
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"Login returned {login_resp.status_code}; falling back to --direct mode."
+                        )
+                    )
                     use_direct = True
             except Exception as exc:
-                self.stdout.write(self.style.WARNING(f"Server unreachable at {base_url} ({exc}); falling back to --direct mode."))
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"Server unreachable at {base_url} ({exc}); falling back to --direct mode."
+                    )
+                )
                 use_direct = True
 
         vehicles = list(
@@ -61,17 +65,20 @@ class Command(BaseCommand):
             .order_by("id")[:8]
         )
         if not vehicles:
-            self.stdout.write(self.style.ERROR("No active vehicles found. Run `python manage.py seed_fleetpulse` first."))
+            self.stdout.write(
+                self.style.ERROR("No active vehicles found. Run `python manage.py seed_fleetpulse` first.")
+            )
             return
 
         state = {
-            v.id: {"corridor": SIMULATION_CORRIDORS[i % len(SIMULATION_CORRIDORS)], "seg": 0, "t": (i * 0.15) % 1.0, "dir": 1}
+            v.id: {"seg_idx": i % 3, "progress": (i * 0.15) % 1.0, "direction": 1}
             for i, v in enumerate(vehicles)
         }
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Simulating {len(vehicles)} Hyderabad vehicles ({'direct' if use_direct else 'HTTP POST /api/tracking/update/'}) every {interval}s..."
+                f"Simulating {len(vehicles)} Hyderabad vehicles "
+                f"({'direct' if use_direct else 'HTTP POST /api/tracking/update/'}) every {interval}s..."
             )
         )
 
@@ -85,61 +92,22 @@ class Command(BaseCommand):
                     self.stdout.write(f"Tick #{tick}: updated {len(updated)} vehicles directly")
                 else:
                     ok_count = 0
-                    for v in vehicles:
-                        st = state[v.id]
-                        pts = st["corridor"]
-                        roll = random.random()
-                        if roll < 0.08:
-                            speed = round(random.uniform(84.0, 96.0), 1)
-                            ignition = True
-                            delta = 0.22
-                        elif roll < 0.16:
-                            speed = 0.0
-                            ignition = True
-                            delta = 0.0
-                        else:
-                            speed = round(random.uniform(36.0, 72.0), 1)
-                            ignition = True
-                            delta = random.uniform(0.14, 0.24)
-
-                        st["t"] += delta * st["dir"]
-                        if st["t"] >= 1.0:
-                            if st["seg"] < len(pts) - 2:
-                                st["seg"] += 1
-                                st["t"] = 0.0
-                            else:
-                                st["dir"] = -1
-                                st["t"] = 1.0
-                        elif st["t"] <= 0.0:
-                            if st["seg"] > 0:
-                                st["seg"] -= 1
-                                st["t"] = 1.0
-                            else:
-                                st["dir"] = 1
-                                st["t"] = 0.0
-
-                        p1, p2 = pts[st["seg"]], pts[st["seg"] + 1]
-                        lat = round(p1[0] + (p2[0] - p1[0]) * st["t"], 6)
-                        lng = round(p1[1] + (p2[1] - p1[1]) * st["t"], 6)
-                        hdg = _bearing(p1[0], p1[1], p2[0], p2[1]) if st["dir"] == 1 else _bearing(p2[0], p2[1], p1[0], p1[1])
-
+                    for idx, v in enumerate(vehicles):
+                        waypoints = get_corridor_waypoints_for_vehicle(v, idx)
+                        if len(waypoints) < 2:
+                            continue
+                        packet = advance_vehicle_simulation_state(v, waypoints, state[v.id])
                         r = session.post(
                             f"{base_url}/api/tracking/update/",
-                            json={
-                                "vehicle_id": v.id,
-                                "lat": lat,
-                                "lng": lng,
-                                "speed": speed,
-                                "heading": hdg,
-                                "ignition": ignition,
-                                "is_simulated": True,
-                            },
+                            json=packet,
                             headers=headers,
                             timeout=5,
                         )
                         if r.status_code in (200, 201):
                             ok_count += 1
-                    self.stdout.write(f"Tick #{tick}: posted {ok_count}/{len(vehicles)} GPS packets to /api/tracking/update/")
+                    self.stdout.write(
+                        f"Tick #{tick}: posted {ok_count}/{len(vehicles)} GPS packets to /api/tracking/update/"
+                    )
 
                 if max_steps and tick >= max_steps:
                     break

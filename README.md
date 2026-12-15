@@ -1,6 +1,6 @@
 # FleetPulse — Intelligent Fleet Management & Predictive Telematics Platform
 
-**Version:** `v1.0.0`  
+**Version:** `v1.1.0`  
 **Stack:** Python · Django 5 · Django REST Framework · Django Channels · Redis · PostgreSQL · React 18 · Vite · Tailwind CSS · React-Leaflet · Recharts · Scikit-learn · Docker
 
 ---
@@ -61,17 +61,22 @@ flowchart LR
 
 ### 3. Real-Time Vehicle Tracking (`apps/tracking` & `config/asgi.py`)
 - **Database Models**:
-  - `GPSLocation`: `vehicle`, `trip` (nullable), `latitude` & `longitude` (`DecimalField`), `speed_kmh`, `heading` (`0–360°`), `ignition_on`, `status` (`MOVING`, `IDLE`, `STOPPED`, `OFFLINE`), `engine_temp_c`, `battery_health_pct`, `fuel_level_pct`, indexed `timestamp`.
-  - `TrackingAlert`: `OVERSPEED`, `ROUTE_DEVIATION`, `UNEXPECTED_STOP`, `GEOFENCE_BREACH`, `HIGH_ENGINE_TEMP`, `LOW_BATTERY`.
+  - `TrackerDevice`: Per-device hardware binding (`AIS140`, `TELTONIKA`, `CONCOX`, `MOBILE_APP`, `SIMULATOR`) mapped to a `Vehicle` via `imei` and SHA-256 hashed API tokens (`X-Tracker-Token` / `Authorization: Tracker <token>`).
+  - `GPSLocation`: `vehicle`, `trip` (nullable), `tracker_device`, `latitude` & `longitude` (`DecimalField`), `speed_kmh`, `heading` (`0–360°`), `ignition_on`, `status` (`MOVING`, `IDLE`, `STOPPED`, `OFFLINE`), `engine_temp_c`, `battery_health_pct`, `fuel_level_pct`, `is_outlier`, `outlier_reason`, `idempotency_key`, and indexed `device_timestamp` / `timestamp`.
+  - `TrackingAlert`: `OVERSPEED`, `ROUTE_DEVIATION`, `UNEXPECTED_STOP`, `PROLONGED_IDLE`, `GEOFENCE_BREACH`, `GEOFENCE_ENTRY`, `GEOFENCE_EXIT`, `VEHICLE_OFFLINE`, `HIGH_ENGINE_TEMP`, `LOW_BATTERY`.
   - `Geofence`: `HUB`, `DEPOT`, and `RESTRICTED` circular zones.
-- **Redis Live State Cache**: Latest vehicle telemetry is cached under `vehicle_live:{id}` in Redis (with automatic in-memory fallback when `USE_REDIS=False`).
+- **Hardware Security & Telemetry Hygiene**:
+  - Rejects unauthenticated (`401`) and mismatched device/vehicle/IMEI spoof attempts (`403`), as well as `DRIVER` submissions for unassigned vehicles.
+  - Filters null-island `(0.0, 0.0)` / invalid coordinates, deduplicates retries via `idempotency_key`, protects live Redis state against out-of-order delayed `device_timestamp` packets, filters impossible GPS jumps exceeding `MAX_IMPLIED_SPEED_KMH` (`200 km/h`) as outliers, and ignores sub-15m stationary GPS drift.
+  - Detects stale trackers past `offline_threshold_seconds` via `POST /api/tracking/check-offline/` or `python manage.py check_fleet_health`, marking them `OFFLINE` and emitting `VEHICLE_OFFLINE` alerts.
+- **Redis Live State Cache**: Latest vehicle telemetry is cached under `vehicle_live:{id}` in Redis (with automatic `LocMemCache` fallback when `USE_REDIS=False`).
 - **WebSockets (`ws://.../ws/tracking/`)**: `FleetTrackingConsumer(AsyncWebsocketConsumer)` joins the `fleet_live` channel group, pushes `initial_snapshot` on connect, and streams `location_update` and `new_alert` payloads in real time.
 - **Frontend Command Center (`LiveTracking.jsx` + `useFleetSocket.js`)**:
   - Top live KPI strip (**Moving**, **Idle**, **Stopped / Offline**, **Total Active Fleet**).
   - Left vehicle list with search + `All / Moving / Idle / Stopped` filter pills and click-to-`flyTo`.
-  - Center `react-leaflet` dark-mode map (**CartoDB Dark Matter** / **OSM Dark** toggle) with heading-rotated SVG markers, `requestAnimationFrame` coordinate/heading interpolation, pulsing moving indicators, geofence circles, and **Trip History Replay** scrubber (`Play/Pause`, `1x/2x/4x`, `S`/`E` pins).
+  - Center `react-leaflet` dark-mode map (**CartoDB Dark Matter** / **OSM Dark** toggle, env-configurable via `VITE_MAP_TILE_URL`) with heading-rotated SVG markers, `requestAnimationFrame` coordinate/heading interpolation, pulsing moving indicators, geofence circles, and **Trip History Replay** scrubber (`Play/Pause`, `1x/2x/4x`, `S`/`E` pins).
   - Right live alerts feed with **Locate on Map** and **Resolve** actions.
-- **CLI GPS Simulator (`simulate_fleet`)**: Streams 5–8 Hyderabad corridor vehicles hitting `POST /api/tracking/update/` every 2 seconds.
+- **CLI GPS Simulator (`simulate_fleet`)**: Shares the canonical waypoint & bearing generator in `simulator.py` and streams Hyderabad corridor vehicles hitting `POST /api/tracking/update/` every 2 seconds (or `--direct` in-process).
 
 ### 4. Driver Management & Performance Scoring (`apps/drivers`)
 - Driver registration, licence number & 30-day expiry alerts, and attendance toggling (`PRESENT`, `ON_LEAVE`, `ABSENT`).
@@ -122,7 +127,7 @@ FleetPulse/
 │   │   ├── vehicles/       # Vehicle registry, driver assignment, Expense
 │   │   ├── drivers/        # Driver profiles, attendance, performance scoring
 │   │   ├── trips/          # Trip & RouteStop lifecycle services
-│   │   ├── tracking/       # GPSLocation, TrackingAlert, Geofence, Redis cache, WS consumer, simulate_fleet
+│   │   ├── tracking/       # GPSLocation, TrackerDevice, TrackingAlert, Geofence, Redis cache, WS consumer, simulate_fleet, check_fleet_health
 │   │   ├── fuel/           # FuelRecord mileage & anomaly analytics
 │   │   ├── routing/        # 2-Opt TSP + OSRM multi-stop route optimizer
 │   │   ├── maintenance/    # MaintenanceRecord, MaintenancePrediction, ML service
@@ -138,7 +143,7 @@ FleetPulse/
 │   ├── vite.config.js
 │   └── src/
 │       ├── components/     # LiveMap, KPICard, CircularRing
-│       ├── hooks/          # useAuth, useFleetSocket, useLiveTracking
+│       ├── hooks/          # useAuth, useFleetSocket
 │       ├── layouts/        # DashboardLayout (dark-navy sidebar & header)
 │       ├── pages/          # Dashboard, LiveTracking, Vehicles, Drivers, Trips, Fuel, Routes, Maintenance, Reports, Settings, Login
 │       └── services/       # Axios JWT client & WebSocket URL helper
@@ -165,7 +170,9 @@ FleetPulse/
 | `POST` | `/api/trips/<id>/start/` | Start a planned trip |
 | `POST` | `/api/trips/<id>/complete/` | Complete trip & cascade updates to Vehicle, Driver, and ML Risk |
 | `GET` | `/api/tracking/live/` | Fetch live fleet snapshot from Redis cache / DB |
-| `POST` | `/api/tracking/update/` | Ingest GPS packet (`vehicle_id`, `lat`, `lng`, `speed`, `heading`, `ignition`) |
+| `POST` | `/api/tracking/update/` | Ingest GPS packet (`JWT` or `X-Tracker-Token` device auth, hygiene & ordering) |
+| `POST` | `/api/tracking/devices/` | Register GPS tracker IMEI & issue token (`POST .../rotate-token/` to rotate) |
+| `POST` | `/api/tracking/check-offline/` | Mark stale vehicles `OFFLINE` and emit connectivity alerts |
 | `GET` | `/api/tracking/history/<vehicle_id>/?trip_id=<id>` | Ordered `[lat, lng, speed, timestamp]` polyline for replay |
 | `GET` | `/api/tracking/alerts/` | Unresolved tracking alerts (`POST .../resolve/` to resolve) |
 | `WS` | `/ws/tracking/?token=<jwt>` | Real-time WebSocket stream (`location_update`, `new_alert`) |
@@ -204,11 +211,18 @@ source .venv/bin/activate
 python manage.py simulate_fleet --interval 2
 ```
 
-#### 3. Frontend Setup (New Terminal)
+#### 3. Check Stale / Offline Trackers (Optional)
+```bash
+cd backend
+source .venv/bin/activate
+python manage.py check_fleet_health --offline-seconds 300
+```
+
+#### 4. Frontend Setup (New Terminal)
 ```bash
 cd frontend
 npm install
-npm run dev
+npm run dev -- --port 5173
 ```
 
 Open **`http://localhost:5173`** in your browser.
@@ -250,4 +264,5 @@ Includes integration tests for RBAC, connected trip completion, fuel mileage & a
 
 ## Release History
 
+- **`v1.1.0`** — Hardened real-world telematics & consolidation: unified `LiveTracking.jsx` + `useFleetSocket.js` + `simulator.py`, added `TrackerDevice` IMEI/token auth (`X-Tracker-Token`), packet idempotency, out-of-order timestamp protection, impossible GPS jump filtering, geofence entry/exit & prolonged idling alerts, stale-vehicle `OFFLINE` detection (`check_fleet_health`), and env-parameterized Docker/Django configuration.
 - **`v1.0.0`** — Initial full-stack release with 9 Django apps, real-time WebSocket GPS tracking + Redis live state cache, `simulate_fleet` CLI simulator, `react-leaflet` dark-navy command center with trip history replay, 2-Opt/OSRM route optimization, Scikit-learn Random Forest predictive maintenance, and Excel/PDF reporting.

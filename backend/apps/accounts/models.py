@@ -44,6 +44,7 @@ class CompanySettings(models.Model):
     maintenance_interval_km = models.PositiveIntegerField(default=15000)
     fuel_anomaly_threshold_pct = models.FloatField(default=25.0)
     route_deviation_meters = models.FloatField(default=1500.0)
+    offline_threshold_seconds = models.PositiveIntegerField(default=300)
     gps_retention_days = models.PositiveIntegerField(default=90)
     updated_at = models.DateTimeField(auto_now=True)
 

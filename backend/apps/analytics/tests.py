@@ -11,7 +11,8 @@ from config.asgi import application
 from apps.accounts.models import CompanySettings
 from apps.drivers.models import Driver
 from apps.fuel.models import FuelRecord
-from apps.tracking.models import TrackingAlert
+from apps.tracking.models import GPSLocation, TrackerDevice, TrackingAlert
+from apps.tracking.services import check_stale_vehicles
 from apps.tracking.simulator import gps_simulator
 from apps.trips.models import Trip
 from apps.vehicles.models import Vehicle
@@ -234,6 +235,144 @@ class FleetPulseIntegrationTests(TransactionTestCase):
 
         updated = gps_simulator.step()
         self.assertEqual(len(updated), 1)
+
+    def test_tracker_auth_hygiene_ordering_and_offline_detection(self):
+        # Provision hardware tracker token for self.vehicle
+        raw_token, prefix, digest = TrackerDevice.issue_new_token()
+        device = TrackerDevice.objects.create(
+            vehicle=self.vehicle,
+            imei="860912050009999",
+            hardware_type="AIS140",
+            token_prefix=prefix,
+            token_hash=digest,
+        )
+        other_vehicle = Vehicle.objects.create(
+            vehicle_code="VH-T02",
+            registration_number="TS09TEST8888",
+            manufacturer="Tata",
+            model_name="Ace",
+            insurance_expiry=date.today() + timedelta(days=100),
+            registration_expiry=date.today() + timedelta(days=100),
+        )
+
+        # 1. Unauthenticated request rejected
+        anon = APIClient()
+        self.assertEqual(
+            anon.post("/api/tracking/update/", {"vehicle_id": self.vehicle.id, "lat": 17.4, "lng": 78.4}, format="json").status_code,
+            401,
+        )
+
+        # 2. Invalid tracker token rejected
+        anon.credentials(HTTP_X_TRACKER_TOKEN="fpt_invalid_token")
+        self.assertEqual(
+            anon.post("/api/tracking/update/", {"lat": 17.4, "lng": 78.4}, format="json").status_code,
+            401,
+        )
+
+        # 3. Valid token cannot spoof another vehicle_id or mismatched IMEI
+        anon.credentials(HTTP_X_TRACKER_TOKEN=raw_token)
+        self.assertEqual(
+            anon.post(
+                "/api/tracking/update/",
+                {"vehicle_id": other_vehicle.id, "lat": 17.4, "lng": 78.4},
+                format="json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            anon.post(
+                "/api/tracking/update/",
+                {"imei": "000000000000000", "lat": 17.4, "lng": 78.4},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # 4. Null-island (0,0) coordinate rejected
+        self.assertEqual(
+            anon.post("/api/tracking/update/", {"lat": 0.0, "lng": 0.0}, format="json").status_code,
+            400,
+        )
+
+        # 5. Valid live packet + idempotent duplicate check
+        t_now = timezone.now()
+        r_ok = anon.post(
+            "/api/tracking/update/",
+            {
+                "imei": device.imei,
+                "lat": 17.390,
+                "lng": 78.490,
+                "speed": 55.0,
+                "ignition": True,
+                "device_timestamp": t_now.isoformat(),
+                "idempotency_key": "pkt-100",
+            },
+            format="json",
+        )
+        self.assertEqual(r_ok.status_code, 201)
+        self.assertFalse(r_ok.data["duplicate"])
+        self.vehicle.refresh_from_db()
+        dist_after_first = self.vehicle.total_distance_km
+
+        r_dup = anon.post(
+            "/api/tracking/update/",
+            {
+                "imei": device.imei,
+                "lat": 17.390,
+                "lng": 78.490,
+                "speed": 55.0,
+                "ignition": True,
+                "device_timestamp": t_now.isoformat(),
+                "idempotency_key": "pkt-100",
+            },
+            format="json",
+        )
+        self.assertEqual(r_dup.status_code, 200)
+        self.assertTrue(r_dup.data["duplicate"])
+        self.vehicle.refresh_from_db()
+        self.assertEqual(self.vehicle.total_distance_km, dist_after_first)
+
+        # 6. Out-of-order delayed packet does not overwrite newer live state
+        r_old = anon.post(
+            "/api/tracking/update/",
+            {
+                "lat": 17.350,
+                "lng": 78.450,
+                "speed": 40.0,
+                "device_timestamp": (t_now - timedelta(minutes=5)).isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(r_old.status_code, 201)
+        self.assertTrue(r_old.data["out_of_order"])
+        self.assertFalse(r_old.data["live_state_updated"])
+        self.vehicle.refresh_from_db()
+        self.assertAlmostEqual(self.vehicle.latest_latitude, 17.390, places=3)
+
+        # 7. Impossible GPS jump (>200 km/h) filtered as outlier without corrupting live state
+        r_jump = anon.post(
+            "/api/tracking/update/",
+            {
+                "lat": 28.6139,  # Delhi jump 1 second later!
+                "lng": 77.2090,
+                "speed": 60.0,
+                "device_timestamp": (t_now + timedelta(seconds=2)).isoformat(),
+            },
+            format="json",
+        )
+        self.assertEqual(r_jump.status_code, 201)
+        self.assertTrue(r_jump.data["outlier_filtered"])
+        self.assertFalse(r_jump.data["live_state_updated"])
+        self.assertTrue(GPSLocation.objects.filter(vehicle=self.vehicle, is_outlier=True).exists())
+        self.vehicle.refresh_from_db()
+        self.assertAlmostEqual(self.vehicle.latest_latitude, 17.390, places=3)
+
+        # 8. Stale / Offline vehicle detection
+        Vehicle.objects.filter(pk=self.vehicle.pk).update(last_seen_at=timezone.now() - timedelta(minutes=15))
+        marked = check_stale_vehicles(offline_seconds=300)
+        self.assertEqual(len(marked), 1)
+        self.assertEqual(marked[0]["telemetry_status"], "OFFLINE")
+        self.assertTrue(TrackingAlert.objects.filter(vehicle=self.vehicle, alert_type="VEHICLE_OFFLINE").exists())
 
     async def test_websocket_live_tracking_stream(self):
         from channels.db import database_sync_to_async

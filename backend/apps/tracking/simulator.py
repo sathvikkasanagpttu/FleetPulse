@@ -1,4 +1,4 @@
-"""Live GPS simulation engine for real-time fleet tracking."""
+"""Shared GPS simulation engine for FleetPulse live tracking."""
 import random
 import threading
 import time
@@ -8,7 +8,7 @@ from django.db import close_old_connections
 from apps.trips.models import Trip
 from apps.vehicles.models import Vehicle
 
-from .services import broadcast_to_fleet_live, ingest_gps_telemetry
+from .services import broadcast_to_fleet_live, compute_bearing, ingest_gps_telemetry
 
 # Realistic Hyderabad & Outer Ring Road logistics corridors
 SIMULATION_CORRIDORS = [
@@ -56,6 +56,88 @@ SIMULATION_CORRIDORS = [
 ]
 
 
+def get_corridor_waypoints_for_vehicle(vehicle: Vehicle, idx: int) -> list[tuple[float, float]]:
+    active_trip = (
+        Trip.objects.filter(vehicle=vehicle, status=Trip.Status.IN_PROGRESS)
+        .prefetch_related("stops")
+        .first()
+    )
+    if active_trip and active_trip.route_polyline and len(active_trip.route_polyline) >= 2:
+        return [(float(p[0]), float(p[1])) for p in active_trip.route_polyline if len(p) >= 2]
+    return SIMULATION_CORRIDORS[idx % len(SIMULATION_CORRIDORS)]
+
+
+def advance_vehicle_simulation_state(
+    vehicle: Vehicle,
+    waypoints: list[tuple[float, float]],
+    state: dict,
+) -> dict:
+    """Single canonical step generator shared by both the in-process manager and CLI simulate_fleet."""
+    if state["seg_idx"] >= len(waypoints) - 1:
+        state["seg_idx"] = 0
+        state["progress"] = 0.0
+        state["direction"] = 1
+
+    roll = random.random()
+    if roll < 0.07:
+        speed = random.uniform(83.0, 96.0)  # Overspeed event
+        ignition_on = True
+        step_delta = 0.22
+    elif roll < 0.14:
+        speed = 0.0  # Idle with ignition on
+        ignition_on = True
+        step_delta = 0.0
+    elif roll < 0.18:
+        speed = 0.0  # Stopped with ignition off
+        ignition_on = False
+        step_delta = 0.0
+    else:
+        speed = random.uniform(38.0, 72.0)
+        ignition_on = True
+        step_delta = random.uniform(0.14, 0.24)
+
+    state["progress"] += step_delta * state["direction"]
+    if state["progress"] >= 1.0:
+        if state["seg_idx"] < len(waypoints) - 2:
+            state["seg_idx"] += 1
+            state["progress"] = 0.0
+        else:
+            state["direction"] = -1
+            state["progress"] = 1.0
+    elif state["progress"] <= 0.0:
+        if state["seg_idx"] > 0:
+            state["seg_idx"] -= 1
+            state["progress"] = 1.0
+        else:
+            state["direction"] = 1
+            state["progress"] = 0.0
+
+    p1 = waypoints[state["seg_idx"]]
+    p2 = waypoints[state["seg_idx"] + 1]
+    t = max(0.0, min(1.0, state["progress"]))
+    lat = round(p1[0] + (p2[0] - p1[0]) * t, 6)
+    lng = round(p1[1] + (p2[1] - p1[1]) * t, 6)
+    heading = (
+        compute_bearing(p1[0], p1[1], p2[0], p2[1])
+        if state["direction"] == 1
+        else compute_bearing(p2[0], p2[1], p1[0], p1[1])
+    )
+    new_temp = round(max(78.0, min(107.0, vehicle.engine_temp_c + random.uniform(-0.5, 0.8))), 1)
+    fuel_pct = round(max(8.0, vehicle.tank_level_pct - (0.12 if speed > 0 else 0.01)), 1)
+
+    return {
+        "vehicle_id": vehicle.id,
+        "lat": lat,
+        "lng": lng,
+        "speed": round(speed, 1),
+        "heading": heading,
+        "ignition": ignition_on,
+        "engine_temp_c": new_temp,
+        "fuel_level_pct": fuel_pct,
+        "is_simulated": True,
+    }
+
+
 class GPSSimulatorManager:
     def __init__(self):
         self._lock = threading.Lock()
@@ -83,15 +165,23 @@ class GPSSimulatorManager:
             if self._running and self._thread and self._thread.is_alive():
                 return self.status()
             self._running = True
-            self._thread = threading.Thread(target=self._run_loop, daemon=True, name="fleetpulse-gps-sim")
+            self._thread = threading.Thread(
+                target=self._run_loop, daemon=True, name="fleetpulse-gps-sim"
+            )
             self._thread.start()
-        broadcast_to_fleet_live("tracking_message", {"type": "simulator_status", "event": "simulator_status", "status": self.status()})
+        broadcast_to_fleet_live(
+            "tracking_message",
+            {"type": "simulator_status", "event": "simulator_status", "status": self.status()},
+        )
         return self.status()
 
     def stop(self) -> dict:
         with self._lock:
             self._running = False
-        broadcast_to_fleet_live("tracking_message", {"type": "simulator_status", "event": "simulator_status", "status": self.status()})
+        broadcast_to_fleet_live(
+            "tracking_message",
+            {"type": "simulator_status", "event": "simulator_status", "status": self.status()},
+        )
         return self.status()
 
     def _run_loop(self):
@@ -102,16 +192,6 @@ class GPSSimulatorManager:
             except Exception:
                 pass
             time.sleep(self._interval_sec)
-
-    def _get_waypoints_for_vehicle(self, vehicle: Vehicle, idx: int) -> list[tuple[float, float]]:
-        active_trip = (
-            Trip.objects.filter(vehicle=vehicle, status=Trip.Status.IN_PROGRESS)
-            .prefetch_related("stops")
-            .first()
-        )
-        if active_trip and active_trip.route_polyline and len(active_trip.route_polyline) >= 2:
-            return [(float(p[0]), float(p[1])) for p in active_trip.route_polyline if len(p) >= 2]
-        return SIMULATION_CORRIDORS[idx % len(SIMULATION_CORRIDORS)]
 
     def step(self) -> list[dict]:
         vehicles = list(
@@ -124,7 +204,7 @@ class GPSSimulatorManager:
         self._tick_count += 1
 
         for idx, vehicle in enumerate(vehicles):
-            waypoints = self._get_waypoints_for_vehicle(vehicle, idx)
+            waypoints = get_corridor_waypoints_for_vehicle(vehicle, idx)
             if len(waypoints) < 2:
                 continue
 
@@ -136,65 +216,16 @@ class GPSSimulatorManager:
                     "direction": 1,
                 },
             )
-
-            if state["seg_idx"] >= len(waypoints) - 1:
-                state["seg_idx"] = 0
-                state["progress"] = 0.0
-                state["direction"] = 1
-
-            # Occasional idle/stopped state (~12% chance) or normal cruising
-            roll = random.random()
-            if roll < 0.07:
-                speed = random.uniform(83.0, 96.0)  # Overspeed event
-                ignition_on = True
-                step_delta = 0.25
-            elif roll < 0.14:
-                speed = 0.0  # Idle with ignition on
-                ignition_on = True
-                step_delta = 0.0
-            elif roll < 0.18:
-                speed = 0.0  # Stopped with ignition off
-                ignition_on = False
-                step_delta = 0.0
-            else:
-                speed = random.uniform(38.0, 72.0)
-                ignition_on = True
-                step_delta = random.uniform(0.14, 0.24)
-
-            state["progress"] += step_delta * state["direction"]
-            if state["progress"] >= 1.0:
-                if state["seg_idx"] < len(waypoints) - 2:
-                    state["seg_idx"] += 1
-                    state["progress"] = 0.0
-                else:
-                    state["direction"] = -1
-                    state["progress"] = 1.0
-            elif state["progress"] <= 0.0:
-                if state["seg_idx"] > 0:
-                    state["seg_idx"] -= 1
-                    state["progress"] = 1.0
-                else:
-                    state["direction"] = 1
-                    state["progress"] = 0.0
-
-            p1 = waypoints[state["seg_idx"]]
-            p2 = waypoints[state["seg_idx"] + 1]
-            t = max(0.0, min(1.0, state["progress"]))
-            lat = p1[0] + (p2[0] - p1[0]) * t
-            lng = p1[1] + (p2[1] - p1[1]) * t
-
-            temp_delta = random.uniform(-0.5, 0.8)
-            new_temp = max(78.0, min(107.0, vehicle.engine_temp_c + temp_delta))
-            fuel_pct = max(8.0, vehicle.tank_level_pct - (0.12 if speed > 0 else 0.01))
-
+            packet = advance_vehicle_simulation_state(vehicle, waypoints, state)
             res = ingest_gps_telemetry(
                 vehicle=vehicle,
-                latitude=round(lat, 6),
-                longitude=round(lng, 6),
-                speed_kmh=round(speed, 1),
-                ignition_on=ignition_on,
-                engine_temp_c=round(new_temp, 1),
-                fuel_level_pct=round(fuel_pct, 1),
+                latitude=packet["lat"],
+                longitude=packet["lng"],
+                speed_kmh=packet["speed"],
+                heading=packet["heading"],
+                ignition_on=packet["ignition"],
+                engine_temp_c=packet["engine_temp_c"],
+                fuel_level_pct=packet["fuel_level_pct"],
                 is_simulated=True,
             )
             results.append(res["live_vehicle"])

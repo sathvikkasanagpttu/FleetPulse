@@ -1,6 +1,30 @@
 from rest_framework import serializers
 
-from .models import Geofence, GPSLocation, TrackingAlert
+from .models import Geofence, GPSLocation, TrackerDevice, TrackingAlert
+
+
+class TrackerDeviceSerializer(serializers.ModelSerializer):
+    vehicle_code = serializers.CharField(source="vehicle.vehicle_code", read_only=True)
+    registration_number = serializers.CharField(source="vehicle.registration_number", read_only=True)
+
+    class Meta:
+        model = TrackerDevice
+        fields = [
+            "id",
+            "vehicle",
+            "vehicle_code",
+            "registration_number",
+            "imei",
+            "device_name",
+            "hardware_type",
+            "token_prefix",
+            "is_active",
+            "last_heartbeat_at",
+            "firmware_version",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "token_prefix", "last_heartbeat_at", "created_at", "updated_at"]
 
 
 class GPSLocationSerializer(serializers.ModelSerializer):
@@ -17,6 +41,7 @@ class GPSLocationSerializer(serializers.ModelSerializer):
             "vehicle_code",
             "registration_number",
             "trip",
+            "tracker_device",
             "latitude",
             "longitude",
             "speed_kmh",
@@ -27,15 +52,19 @@ class GPSLocationSerializer(serializers.ModelSerializer):
             "battery_health_pct",
             "fuel_level_pct",
             "is_simulated",
+            "is_outlier",
+            "outlier_reason",
+            "device_timestamp",
             "timestamp",
         ]
 
 
 class GPSUpdateInputSerializer(serializers.Serializer):
-    """Accepts both canonical spec keys (lat, lng, speed, ignition) and full keys (latitude, longitude, speed_kmh, ignition_on)."""
+    """Accepts hardware/AIS-140/mobile/simulator payloads with normalized coordinate hygiene."""
 
     vehicle_id = serializers.IntegerField(required=False)
     vehicle_code = serializers.CharField(required=False)
+    imei = serializers.CharField(required=False, max_length=32)
     trip_id = serializers.IntegerField(required=False, allow_null=True)
 
     lat = serializers.FloatField(min_value=-90.0, max_value=90.0, required=False)
@@ -50,6 +79,10 @@ class GPSUpdateInputSerializer(serializers.Serializer):
     ignition = serializers.BooleanField(required=False)
     ignition_on = serializers.BooleanField(required=False)
 
+    device_timestamp = serializers.DateTimeField(required=False, allow_null=True)
+    timestamp = serializers.DateTimeField(required=False, allow_null=True)
+    idempotency_key = serializers.CharField(required=False, allow_blank=True, max_length=96, default="")
+
     engine_temp_c = serializers.FloatField(min_value=-20.0, max_value=160.0, required=False, allow_null=True)
     battery_health_pct = serializers.FloatField(min_value=0.0, max_value=100.0, required=False, allow_null=True)
     fuel_level_pct = serializers.FloatField(min_value=0.0, max_value=100.0, required=False, allow_null=True)
@@ -60,6 +93,8 @@ class GPSUpdateInputSerializer(serializers.Serializer):
         lng = attrs.get("longitude") if attrs.get("longitude") is not None else attrs.get("lng")
         if lat is None or lng is None:
             raise serializers.ValidationError("Both latitude/lat and longitude/lng are required.")
+        if abs(float(lat)) < 1e-6 and abs(float(lng)) < 1e-6:
+            raise serializers.ValidationError("Null-island (0.0, 0.0) is not a valid GPS fix.")
         attrs["resolved_latitude"] = float(lat)
         attrs["resolved_longitude"] = float(lng)
 
@@ -73,6 +108,7 @@ class GPSUpdateInputSerializer(serializers.Serializer):
         else:
             attrs["resolved_ignition"] = True
 
+        attrs["resolved_device_timestamp"] = attrs.get("device_timestamp") or attrs.get("timestamp")
         return attrs
 
 

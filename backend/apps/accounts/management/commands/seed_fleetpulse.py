@@ -10,7 +10,7 @@ from apps.drivers.models import Driver
 from apps.fuel.models import FuelRecord
 from apps.maintenance.models import MaintenanceRecord
 from apps.maintenance.services import evaluate_vehicle_maintenance
-from apps.tracking.models import Geofence, GPSLocation, TrackingAlert
+from apps.tracking.models import Geofence, GPSLocation, TrackerDevice, TrackingAlert
 from apps.trips.models import RouteStop, Trip
 from apps.vehicles.models import Vehicle
 from ml_models.train_model import train_and_evaluate
@@ -308,7 +308,17 @@ class Command(BaseCommand):
             zone_type="RESTRICTED",
         )
 
-        for v in vehicles:
+        for idx, v in enumerate(vehicles):
+            _, prefix, digest = TrackerDevice.issue_new_token()
+            TrackerDevice.objects.create(
+                vehicle=v,
+                imei=f"86091205000{1000 + idx}",
+                device_name=f"AIS-140 Unit {v.vehicle_code}",
+                hardware_type="AIS140",
+                token_prefix=prefix,
+                token_hash=digest,
+                last_heartbeat_at=now,
+            )
             if v.latest_latitude and v.latest_longitude:
                 GPSLocation.objects.create(
                     vehicle=v,

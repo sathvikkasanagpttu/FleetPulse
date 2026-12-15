@@ -39,14 +39,14 @@ export default function LiveMap({
       zoomControl: true,
     });
 
-    // Free OpenStreetMap tiles styled into dark-navy theme via CSS filter in index.css
-    const osmTiles = L.tileLayer(
-      "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-      {
-        attribution: "&copy; OpenStreetMap contributors",
-        maxZoom: 19,
-      }
-    );
+    const tileUrl =
+      import.meta.env.VITE_MAP_TILE_URL || "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    const tileAttr =
+      import.meta.env.VITE_MAP_ATTRIBUTION || "&copy; OpenStreetMap contributors";
+    const osmTiles = L.tileLayer(tileUrl, {
+      attribution: tileAttr,
+      maxZoom: 19,
+    });
     osmTiles.addTo(map);
 
     layersRef.current.geofences = L.layerGroup().addTo(map);
@@ -245,7 +245,9 @@ export default function LiveMap({
     <div
       ref={containerRef}
       style={{ height, width: "100%" }}
-      className="rounded-xl overflow-hidden border border-navy-700/80 z-0"
+      className={`rounded-xl overflow-hidden border border-navy-700/80 z-0 ${
+        import.meta.env.VITE_MAP_TILE_URL ? "" : "dark-map-tiles"
+      }`}
     />
   );
 }

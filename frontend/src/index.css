@@ -29,7 +29,8 @@
   background: #080f1d;
   font-family: "Inter", sans-serif;
 }
-.osm-dark-filter .leaflet-tile-pane {
+.osm-dark-filter .leaflet-tile-pane,
+.dark-map-tiles .leaflet-tile-pane {
   filter: invert(92%) hue-rotate(185deg) brightness(92%) contrast(92%) saturate(75%);
 }
 .leaflet-popup-content-wrapper,

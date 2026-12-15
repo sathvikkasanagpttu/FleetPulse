@@ -101,19 +101,32 @@ else:
     }
 
 USE_REDIS = os.getenv("USE_REDIS", "False").lower() in ("true", "1", "yes")
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 if USE_REDIS:
     CHANNEL_LAYERS = {
         "default": {
             "BACKEND": "channels_redis.core.RedisChannelLayer",
             "CONFIG": {
-                "hosts": [os.getenv("REDIS_URL", "redis://localhost:6379/0")],
+                "hosts": [REDIS_URL],
             },
+        }
+    }
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.redis.RedisCache",
+            "LOCATION": REDIS_URL,
         }
     }
 else:
     CHANNEL_LAYERS = {
         "default": {
             "BACKEND": "channels.layers.InMemoryChannelLayer",
+        }
+    }
+    CACHES = {
+        "default": {
+            "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+            "LOCATION": "fleetpulse-local-cache",
         }
     }
 
@@ -141,6 +154,14 @@ CORS_ALLOWED_ORIGINS = [
     for o in os.getenv(
         "CORS_ALLOWED_ORIGINS",
         "http://localhost:5173,http://127.0.0.1:5173,http://localhost:3000",
+    ).split(",")
+    if o.strip()
+]
+CSRF_TRUSTED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "CSRF_TRUSTED_ORIGINS",
+        ",".join(CORS_ALLOWED_ORIGINS),
     ).split(",")
     if o.strip()
 ]
@@ -187,5 +208,8 @@ SPECTACULAR_SETTINGS = {
 }
 
 OSRM_BASE_URL = os.getenv("OSRM_BASE_URL", "https://router.project-osrm.org")
+ROUTING_API_KEY = os.getenv("ROUTING_API_KEY", "")
+TRACKER_OFFLINE_SECONDS = int(os.getenv("TRACKER_OFFLINE_SECONDS", "300"))
+MAX_IMPLIED_SPEED_KMH = float(os.getenv("MAX_IMPLIED_SPEED_KMH", "200.0"))
 DATASET_DIR = PROJECT_ROOT / "dataset"
 ML_MODELS_DIR = BASE_DIR / "ml_models" / "saved_models"

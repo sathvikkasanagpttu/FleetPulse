@@ -29,12 +29,12 @@ import {
 import CircularRing from "../components/CircularRing";
 import KPICard from "../components/KPICard";
 import LiveMap from "../components/LiveMap";
-import { useLiveTracking } from "../hooks/useLiveTracking";
+import { useFleetSocket } from "../hooks/useFleetSocket";
 import api from "../services/api";
 
 export default function DashboardPage() {
   const [dashboard, setDashboard] = useState(null);
-  const { vehicles, alerts, trails, simulator, wsConnected, startSimulator, stopSimulator } = useLiveTracking();
+  const { vehicles, alerts, trails, simulator, wsConnected, startSimulator, stopSimulator } = useFleetSocket();
 
   useEffect(() => {
     api.get("/analytics/dashboard/").then((res) => setDashboard(res.data)).catch(() => {});

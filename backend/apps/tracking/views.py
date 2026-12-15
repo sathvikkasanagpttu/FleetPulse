@@ -3,20 +3,23 @@ from rest_framework import permissions, status, viewsets
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework_simplejwt.authentication import JWTAuthentication
 
-from apps.accounts.permissions import IsManagerAdminOrReadOnly, IsOperationalContributor
+from apps.accounts.permissions import IsManagerAdminOrReadOnly, log_audit
 from apps.trips.models import Trip
 from apps.vehicles.models import Vehicle
 
+from .authentication import IsTrackerOrOperationalUser, TrackerDeviceAuthentication, TrackerPrincipal
 from .cache import get_many_vehicle_live_states, set_vehicle_live_state
-from .models import Geofence, GPSLocation, TrackingAlert
+from .models import Geofence, GPSLocation, TrackerDevice, TrackingAlert
 from .serializers import (
     GeofenceSerializer,
     GPSLocationSerializer,
     GPSUpdateInputSerializer,
+    TrackerDeviceSerializer,
     TrackingAlertSerializer,
 )
-from .services import build_vehicle_live_dict, ingest_gps_telemetry
+from .services import build_vehicle_live_dict, check_stale_vehicles, ingest_gps_telemetry
 from .simulator import gps_simulator
 
 
@@ -47,7 +50,10 @@ class LiveTrackingView(APIView):
         counts = {
             "moving": sum(1 for v in live_vehicles if v.get("telemetry_status") == "MOVING"),
             "idle": sum(1 for v in live_vehicles if v.get("telemetry_status") == "IDLE"),
-            "stopped": sum(1 for v in live_vehicles if v.get("telemetry_status") in ("STOPPED", "OFFLINE")),
+            "stopped": sum(
+                1 for v in live_vehicles if v.get("telemetry_status") in ("STOPPED", "OFFLINE")
+            ),
+            "offline": sum(1 for v in live_vehicles if v.get("telemetry_status") == "OFFLINE"),
             "total": len(live_vehicles),
         }
 
@@ -65,26 +71,65 @@ class LiveTrackingView(APIView):
 
 
 class GPSUpdateView(APIView):
-    """Ingest real or simulated GPS coordinates, cache in Redis, evaluate alerts, and broadcast."""
+    """Ingest hardware tracker or operational GPS telemetry with device binding, hygiene, and ordering."""
 
-    permission_classes = [IsOperationalContributor]
+    authentication_classes = [TrackerDeviceAuthentication, JWTAuthentication]
+    permission_classes = [IsTrackerOrOperationalUser]
 
     def post(self, request):
         serializer = GPSUpdateInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
-        vehicle = None
-        if data.get("vehicle_id"):
-            vehicle = Vehicle.objects.filter(pk=data["vehicle_id"]).first()
-        elif data.get("vehicle_code"):
-            vehicle = Vehicle.objects.filter(vehicle_code=data["vehicle_code"]).first()
+        tracker_device = None
+        if isinstance(request.user, TrackerPrincipal):
+            tracker_device = request.user.device
+            bound_vehicle = tracker_device.vehicle
+            if data.get("imei") and data["imei"] != tracker_device.imei:
+                return Response(
+                    {"detail": "Tracker IMEI does not match authenticated device token."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if data.get("vehicle_id") and int(data["vehicle_id"]) != bound_vehicle.id:
+                return Response(
+                    {"detail": "Tracker token is not authorized for the requested vehicle_id."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            if data.get("vehicle_code") and data["vehicle_code"] != bound_vehicle.vehicle_code:
+                return Response(
+                    {"detail": "Tracker token is not authorized for the requested vehicle_code."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+            vehicle = bound_vehicle
+        else:
+            vehicle = None
+            if data.get("vehicle_id"):
+                vehicle = Vehicle.objects.select_related("current_driver").filter(pk=data["vehicle_id"]).first()
+            elif data.get("vehicle_code"):
+                vehicle = Vehicle.objects.select_related("current_driver").filter(
+                    vehicle_code=data["vehicle_code"]
+                ).first()
+            elif data.get("imei"):
+                dev = TrackerDevice.objects.select_related("vehicle__current_driver").filter(
+                    imei=data["imei"], is_active=True
+                ).first()
+                if dev:
+                    vehicle = dev.vehicle
+                    tracker_device = dev
 
-        if not vehicle:
-            return Response(
-                {"detail": "Provide a valid vehicle_id or vehicle_code."},
-                status=status.HTTP_404_NOT_FOUND,
-            )
+            if not vehicle:
+                return Response(
+                    {"detail": "Provide a valid vehicle_id, vehicle_code, or registered IMEI."},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+
+            if getattr(request.user, "role", None) == "DRIVER":
+                drv_profile = getattr(request.user, "driver_profile", None)
+                if drv_profile is None or vehicle.current_driver_id != drv_profile.id:
+                    return Response(
+                        {"detail": "Drivers can only submit GPS telemetry for their assigned vehicle."},
+                        status=status.HTTP_403_FORBIDDEN,
+                    )
 
         trip = Trip.objects.filter(pk=data["trip_id"]).first() if data.get("trip_id") else None
 
@@ -99,15 +144,24 @@ class GPSUpdateView(APIView):
             battery_health_pct=data.get("battery_health_pct"),
             fuel_level_pct=data.get("fuel_level_pct"),
             trip=trip,
+            tracker_device=tracker_device,
+            device_timestamp=data.get("resolved_device_timestamp"),
+            idempotency_key=data.get("idempotency_key", ""),
             is_simulated=data.get("is_simulated", False),
         )
+
+        http_code = status.HTTP_200_OK if res["duplicate"] else status.HTTP_201_CREATED
         return Response(
             {
                 "location": GPSLocationSerializer(res["gps"]).data,
                 "vehicle": res["live_vehicle"],
                 "alerts_triggered": TrackingAlertSerializer(res["alerts"], many=True).data,
+                "duplicate": res["duplicate"],
+                "out_of_order": res["out_of_order"],
+                "outlier_filtered": res["outlier_filtered"],
+                "live_state_updated": res["live_state_updated"],
             },
-            status=status.HTTP_201_CREATED,
+            status=http_code,
         )
 
 
@@ -118,25 +172,29 @@ class VehicleLocationHistoryView(APIView):
 
     def get(self, request, vehicle_id):
         trip_id = request.query_params.get("trip_id")
-        qs = GPSLocation.objects.select_related("vehicle", "trip").filter(vehicle_id=vehicle_id)
+        qs = GPSLocation.objects.select_related("vehicle", "trip").filter(
+            vehicle_id=vehicle_id, is_outlier=False
+        )
         if trip_id:
             qs = qs.filter(trip_id=trip_id)
 
-        locations = list(qs.order_by("timestamp")[:300])
+        locations = list(qs.order_by("device_timestamp", "timestamp")[:300])
         polyline = [
             [
                 float(loc.latitude),
                 float(loc.longitude),
                 float(loc.speed_kmh),
-                loc.timestamp.isoformat(),
+                loc.device_timestamp.isoformat(),
             ]
             for loc in locations
         ]
 
-        # If a trip_id was requested or vehicle has an active/recent trip with fewer than 2 GPS points,
-        # include planned route coordinates as fallback preview if GPS points are empty.
         trip_meta = None
-        trip_obj = Trip.objects.filter(pk=trip_id).first() if trip_id else Trip.objects.filter(vehicle_id=vehicle_id).order_by("-created_at").first()
+        trip_obj = (
+            Trip.objects.filter(pk=trip_id).first()
+            if trip_id
+            else Trip.objects.filter(vehicle_id=vehicle_id).order_by("-created_at").first()
+        )
         if trip_obj:
             trip_meta = {
                 "id": trip_obj.id,
@@ -171,6 +229,48 @@ class VehicleLocationHistoryView(APIView):
         )
 
 
+class CheckOfflineVehiclesView(APIView):
+    """Trigger stale-tracker check and mark offline vehicles."""
+
+    permission_classes = [IsManagerAdminOrReadOnly]
+
+    def post(self, request):
+        seconds = request.data.get("offline_seconds")
+        offline_list = check_stale_vehicles(
+            offline_seconds=int(seconds) if seconds is not None else None
+        )
+        return Response({"marked_offline_count": len(offline_list), "vehicles": offline_list})
+
+
+class TrackerDeviceViewSet(viewsets.ModelViewSet):
+    """Manage GPS hardware devices bound to vehicles and issue/rotate tracker API tokens."""
+
+    queryset = TrackerDevice.objects.select_related("vehicle").all().order_by("-created_at")
+    serializer_class = TrackerDeviceSerializer
+    permission_classes = [IsManagerAdminOrReadOnly]
+    filterset_fields = ["vehicle", "hardware_type", "is_active"]
+    search_fields = ["imei", "device_name", "vehicle__vehicle_code", "vehicle__registration_number"]
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        raw_token, prefix, digest = TrackerDevice.issue_new_token()
+        device = serializer.save(token_prefix=prefix, token_hash=digest)
+        log_audit(request, "CREATE", "TrackerDevice", device.id, {"imei": device.imei, "vehicle": device.vehicle.vehicle_code})
+        out = self.get_serializer(device).data
+        out["raw_token"] = raw_token  # Shown once upon provisioning
+        return Response(out, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], url_path="rotate-token")
+    def rotate_token(self, request, pk=None):
+        device = self.get_object()
+        raw_token = device.rotate_token()
+        log_audit(request, "ROTATE_TOKEN", "TrackerDevice", device.id, {"imei": device.imei})
+        out = self.get_serializer(device).data
+        out["raw_token"] = raw_token
+        return Response(out)
+
+
 class SimulatorControlView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -203,8 +303,11 @@ class TrackingAlertViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         qs = super().get_queryset()
-        # Default GET /api/tracking/alerts/ returns unresolved alerts unless ?all=true
-        if self.action == "list" and self.request.query_params.get("all") != "true" and "is_resolved" not in self.request.query_params:
+        if (
+            self.action == "list"
+            and self.request.query_params.get("all") != "true"
+            and "is_resolved" not in self.request.query_params
+        ):
             return qs.filter(is_resolved=False)
         return qs
 

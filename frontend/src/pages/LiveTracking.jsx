@@ -580,8 +580,14 @@ export default function LiveTracking() {
               <MapController flyTarget={flyTarget} />
               {tileMode === "carto" ? (
                 <TileLayer
-                  url="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-                  attribution="&copy; OpenStreetMap &copy; CARTO"
+                  url={
+                    import.meta.env.VITE_MAP_TILE_URL ||
+                    "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
+                  }
+                  attribution={
+                    import.meta.env.VITE_MAP_ATTRIBUTION ||
+                    "&copy; OpenStreetMap &copy; CARTO"
+                  }
                 />
               ) : (
                 <TileLayer
